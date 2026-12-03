@@ -5,8 +5,10 @@ import {
   Curso,
   EstudianteGrupo,
   Grupo,
+  Horario,
   Jornada,
   NivelIdioma,
+  PeriodoAcademico,
 } from '../src/horarios/entidades/index.js';
 import { Estudiante, Rol } from '../src/seguridad/entidades/index.js';
 import { borrarUsuarios, crearApp, usuarioConSesion } from './utilidades.js';
@@ -175,10 +177,73 @@ describe('Inscripción y baja en grupos (e2e, RF-26, RF-27)', () => {
     ).toHaveLength(1);
   });
 
-  it('un grupo con inscripciones no se puede eliminar (RNF-19)', async () => {
-    await request(app.getHttpServer())
-      .delete(`/api/grupos/${grupos.ingles.id}`)
-      .set('Authorization', `Bearer ${admin.token}`)
-      .expect(409);
+  it('eliminar un grupo borra sus inscripciones y avisa si está en el horario vigente (RF-12)', async () => {
+    const comoAdmin = { Authorization: `Bearer ${admin.token}` };
+    const impacto = (id: string) =>
+      request(app.getHttpServer())
+        .get(`/api/grupos/${id}/impacto-eliminacion`)
+        .set(comoAdmin)
+        .expect(200);
+
+    // Un horario vigente que incluye el grupo de inglés.
+    const periodos = fuente.getRepository(PeriodoAcademico);
+    let periodo = await periodos.findOneBy({ activo: true });
+    const periodoPropio = !periodo;
+    periodo ??= await periodos.save({
+      nombre: `${marca}-p`,
+      fechaInicio: '2031-01-20',
+      fechaFin: '2031-06-10',
+      activo: true,
+    });
+    const horario = await fuente.getRepository(Horario).save({
+      periodo,
+      asignaciones: [
+        {
+          grupoId: grupos.ingles.id,
+          docenteId: grupos.ingles.id,
+          aulaId: grupos.ingles.id,
+          franjaId: grupos.ingles.id,
+        },
+      ],
+      fitness: 1,
+      generaciones: 1,
+      tiempoEjecucionMs: 1,
+      validacion: {} as Horario['validacion'],
+      archivado: false,
+    });
+    try {
+      expect((await impacto(grupos.ingles.id)).body).toEqual({
+        inscritos: 1,
+        enHorarioActivo: true,
+      });
+      expect((await impacto(grupos.frances.id)).body.enHorarioActivo).toBe(
+        false,
+      );
+
+      await request(app.getHttpServer())
+        .delete(`/api/grupos/${grupos.ingles.id}`)
+        .set(comoAdmin)
+        .expect(204);
+    } finally {
+      await fuente.getRepository(Horario).delete({ id: horario.id });
+      if (periodoPropio) await periodos.delete({ id: periodo.id });
+    }
+
+    // Se van el grupo y todas sus inscripciones; la cuenta de Ana sigue.
+    expect(
+      await fuente.getRepository(Grupo).findOneBy({ id: grupos.ingles.id }),
+    ).toBeNull();
+    expect(
+      await fuente
+        .getRepository(EstudianteGrupo)
+        .countBy({ grupo: { id: grupos.ingles.id } }),
+    ).toBe(0);
+    const historial = await misGrupos(ana, '?historial=true').expect(200);
+    expect(
+      historial.body.some(
+        (i: { grupo: { id: string } }) => i.grupo.id === grupos.ingles.id,
+      ),
+    ).toBe(false);
+    expect(historial.body.length).toBeGreaterThan(0);
   });
 });

@@ -16,7 +16,9 @@ import {
 import { desplazamiento, Pagina } from '../../compartido/paginacion.js';
 import { AuditoriaService } from '../../seguridad/auditoria/auditoria.service.js';
 import { Curso } from '../entidades/curso.entity.js';
+import { EstudianteGrupo } from '../entidades/estudiante-grupo.entity.js';
 import { Grupo } from '../entidades/grupo.entity.js';
+import { Horario } from '../entidades/horario.entity.js';
 import {
   ActualizarGrupoDto,
   CrearGrupoDto,
@@ -36,8 +38,7 @@ export function generarCodigoAcceso(): string {
 
 const MENSAJES = {
   unico: 'Ya existe un grupo con ese código.',
-  enUso:
-    'El grupo tiene estudiantes inscritos o evaluaciones y no se puede eliminar.',
+  enUso: 'El grupo tiene datos asociados y no se puede eliminar.',
 };
 
 /** Grupos (RF-12). El código de acceso se genera solo y se puede regenerar. */
@@ -148,12 +149,58 @@ export class GruposService {
     return guardado;
   }
 
+  /**
+   * Lo que se afecta al eliminar el grupo, para avisarlo antes de confirmar: cuántos
+   * estudiantes lo tienen activo y si aparece en el horario vigente del período en curso.
+   */
+  async impactoEliminacion(
+    id: string,
+  ): Promise<{ inscritos: number; enHorarioActivo: boolean }> {
+    await this.obtener(id);
+    const [inscritos, horario] = await Promise.all([
+      this.fuente
+        .getRepository(EstudianteGrupo)
+        .countBy({ grupo: { id }, activo: true }),
+      this.fuente.getRepository(Horario).findOne({
+        where: { archivado: false, periodo: { activo: true } },
+        order: { creadoEn: 'DESC' },
+      }),
+    ]);
+    return {
+      inscritos,
+      enHorarioActivo: Boolean(
+        horario?.asignaciones.some((a) => a.grupoId === id),
+      ),
+    };
+  }
+
+  /**
+   * Elimina el grupo junto con sus inscripciones (activas e historial). Las cuentas de
+   * los estudiantes no cambian: solo pierden el acceso al grupo. Las evaluaciones no
+   * dependen del grupo (se asignan al docente y las respuestas son anónimas), así que se
+   * conservan. Si el grupo estaba en el horario vigente, esas asignaciones quedan sin
+   * grupo hasta que se regenere el horario.
+   */
   async eliminar(id: string, actor: Actor): Promise<void> {
     const grupo = await this.obtener(id);
-    await conRestricciones(() => this.repo.delete({ id }), MENSAJES);
+    const impacto = await this.impactoEliminacion(id);
+    const inscripcionesEliminadas = await conRestricciones(
+      () =>
+        this.fuente.transaction(async (tx) => {
+          const borradas = await tx.delete(EstudianteGrupo, {
+            grupo: { id },
+          });
+          await tx.delete(Grupo, { id });
+          return borradas.affected ?? 0;
+        }),
+      MENSAJES,
+    );
     await this.registrar(actor, 'ELIMINAR_GRUPO', {
       grupoId: id,
       codigo: grupo.codigo,
+      estudiantesActivos: impacto.inscritos,
+      inscripcionesEliminadas,
+      enHorarioActivo: impacto.enHorarioActivo,
     });
   }
 

@@ -77,6 +77,15 @@ export class GruposController {
     return this.servicio.actualizar(id, datos, actorDe(u, r));
   }
 
+  @Get(':id/impacto-eliminacion')
+  @ApiOperation({
+    summary:
+      'Estudiantes inscritos y presencia en el horario vigente, para avisar antes de eliminar',
+  })
+  impactoEliminacion(@Param('id', ParseUUIDPipe) id: string) {
+    return this.servicio.impactoEliminacion(id);
+  }
+
   @Post(':id/regenerar-codigo')
   @ApiOperation({
     summary: 'Genera un código de acceso nuevo; el anterior deja de servir',
@@ -90,7 +99,10 @@ export class GruposController {
   }
 
   @Delete(':id')
-  @ApiOperation({ summary: 'Elimina un grupo' })
+  @ApiOperation({
+    summary:
+      'Elimina un grupo y sus inscripciones; las cuentas y las evaluaciones se conservan',
+  })
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiConflictResponse({ description: 'El grupo está en uso.' })
   async eliminar(
