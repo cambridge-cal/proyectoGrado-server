@@ -9,6 +9,7 @@ import type { Actor } from '../../compartido/actor.js';
 import { conRestricciones } from '../../compartido/errores-bd.js';
 import { desplazamiento, Pagina } from '../../compartido/paginacion.js';
 import { AuditoriaService } from '../../seguridad/auditoria/auditoria.service.js';
+import { restablecerDisponibilidadCompleta } from '../docentes/disponibilidad-completa.js';
 import { PeriodoAcademico } from '../entidades/periodo-academico.entity.js';
 import {
   ActualizarPeriodoDto,
@@ -22,7 +23,11 @@ const MENSAJES = {
     'El período tiene horarios o evaluaciones asociados y no se puede eliminar.',
 };
 
-/** Períodos académicos (RF-09). Solo uno activo a la vez. */
+/**
+ * Períodos académicos (RF-09). Solo uno activo a la vez. Cuando el período activo
+ * termina (se desactiva, otro toma su lugar o se elimina), la disponibilidad de los
+ * docentes vuelve a quedar completa para el período siguiente (RF-16).
+ */
 @Injectable()
 export class PeriodosService {
   constructor(
@@ -56,10 +61,13 @@ export class PeriodosService {
 
   async crear(datos: CrearPeriodoDto, actor: Actor): Promise<PeriodoAcademico> {
     validarFechas(datos.fechaInicio, datos.fechaFin);
+    let docentesRestablecidos = 0;
     const periodo = await conRestricciones(
       () =>
         this.fuente.transaction(async (tx) => {
-          if (datos.activo) await this.desactivarTodos(tx);
+          if (datos.activo) {
+            docentesRestablecidos = await this.terminarActivo(tx);
+          }
           return tx.save(
             tx.create(PeriodoAcademico, {
               ...datos,
@@ -74,6 +82,7 @@ export class PeriodosService {
       nombre: periodo.nombre,
       activo: periodo.activo,
     });
+    await this.registrarRestablecimiento(actor, docentesRestablecidos);
     return periodo;
   }
 
@@ -82,6 +91,7 @@ export class PeriodosService {
     datos: ActualizarPeriodoDto,
     actor: Actor,
   ): Promise<PeriodoAcademico> {
+    let docentesRestablecidos = 0;
     const periodo = await conRestricciones(
       () =>
         this.fuente.transaction(async (tx) => {
@@ -90,9 +100,17 @@ export class PeriodosService {
             datos.fechaInicio ?? actual.fechaInicio,
             datos.fechaFin ?? actual.fechaFin,
           );
-          if (datos.activo && !actual.activo) await this.desactivarTodos(tx);
+          const estabaActivo = actual.activo;
+          if (datos.activo && !estabaActivo) {
+            docentesRestablecidos = await this.terminarActivo(tx);
+          }
           Object.assign(actual, datos);
-          return tx.save(actual);
+          const guardado = await tx.save(actual);
+          // Se desactiva el período en curso: termina y la disponibilidad se restablece.
+          if (estabaActivo && datos.activo === false) {
+            docentesRestablecidos = await restablecerDisponibilidadCompleta(tx);
+          }
+          return guardado;
         }),
       MENSAJES,
     );
@@ -100,19 +118,29 @@ export class PeriodosService {
       periodoId: id,
       campos: Object.keys(datos),
     });
+    await this.registrarRestablecimiento(actor, docentesRestablecidos);
     return periodo;
   }
 
   async eliminar(id: string, actor: Actor): Promise<void> {
     const periodo = await this.buscar(this.fuente.manager, id);
+    let docentesRestablecidos = 0;
     await conRestricciones(
-      () => this.fuente.getRepository(PeriodoAcademico).delete({ id }),
+      () =>
+        this.fuente.transaction(async (tx) => {
+          await tx.delete(PeriodoAcademico, { id });
+          // Eliminar el período en curso también lo termina.
+          if (periodo.activo) {
+            docentesRestablecidos = await restablecerDisponibilidadCompleta(tx);
+          }
+        }),
       MENSAJES,
     );
     await this.registrar(actor, 'ELIMINAR_PERIODO', {
       periodoId: id,
       nombre: periodo.nombre,
     });
+    await this.registrarRestablecimiento(actor, docentesRestablecidos);
   }
 
   private async buscar(
@@ -124,8 +152,23 @@ export class PeriodosService {
     return periodo;
   }
 
-  private desactivarTodos(tx: EntityManager) {
-    return tx.update(PeriodoAcademico, { activo: true }, { activo: false });
+  /**
+   * Desactiva el período en curso, si lo hay, y restablece la disponibilidad completa.
+   * Devuelve cuántos docentes se restablecieron (0 si no había período activo).
+   */
+  private async terminarActivo(tx: EntityManager): Promise<number> {
+    const resultado = await tx.update(
+      PeriodoAcademico,
+      { activo: true },
+      { activo: false },
+    );
+    if (!resultado.affected) return 0;
+    return restablecerDisponibilidadCompleta(tx);
+  }
+
+  private async registrarRestablecimiento(actor: Actor, docentes: number) {
+    if (!docentes) return;
+    await this.registrar(actor, 'RESTABLECER_DISPONIBILIDAD', { docentes });
   }
 
   private registrar(actor: Actor, accion: string, detalle: object) {
