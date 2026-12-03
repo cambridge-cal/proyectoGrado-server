@@ -8,7 +8,11 @@ import type {
   InstanciaMotor,
   Violacion,
 } from '../motor/tipos.js';
-import { CLIENTE_GEMINI, type ClienteGemini } from './cliente-gemini.js';
+import {
+  CLIENTE_GEMINI,
+  type ClienteGemini,
+  type SolicitudGemini,
+} from './cliente-gemini.js';
 import {
   construirMensaje,
   type ContextoGemini,
@@ -117,7 +121,48 @@ export interface ResultadoValidacion {
 }
 
 /** RNF-02 da 3 minutos al proceso completo; el AG y la BT tardan pocos segundos (TKT-019). */
-export const TIMEOUT_POR_DEFECTO_MS = 120_000;
+/**
+ * Espera máxima por horario, sumando reintentos y modelos de respaldo. Con 120 s el
+ * Administrador esperaba dos minutos para enterarse de un fallo; si Gemini no alcanza,
+ * el horario del motor se guarda igual (RNF-18).
+ */
+export const TIMEOUT_POR_DEFECTO_MS = 45_000;
+/** Esperas antes de reintentar el mismo modelo ante un error temporal (500, 502, 503, 504). */
+export const ESPERAS_REINTENTO_MS = [2_000, 5_000];
+/**
+ * Tiempo máximo del modelo principal cuando hay respaldo, para que al respaldo le quede
+ * margen si el principal se queda sin responder.
+ */
+export const MAXIMO_PRINCIPAL_MS = 30_000;
+
+/** Fallo de la llamada a Gemini ya clasificado para elegir el estado del respaldo. */
+class FalloGemini extends Error {
+  constructor(
+    readonly estado: 'TIEMPO_AGOTADO' | 'CUOTA_AGOTADA' | 'ERROR',
+    readonly modelo: string,
+    readonly codigo: number | undefined,
+  ) {
+    super(estado);
+  }
+}
+
+type ErrorApi = { name?: string; status?: number; message?: string };
+const esTiempoAgotado = (e: ErrorApi) =>
+  e?.name === 'TimeoutError' || e?.name === 'AbortError';
+const esCuota = (e: ErrorApi) =>
+  e?.status === 429 || /RESOURCE_EXHAUSTED/.test(e?.message ?? '');
+/** Errores del lado de Google que suelen pasar en segundos: alta demanda o caída breve. */
+const esTemporal = (e: ErrorApi) =>
+  [500, 502, 503, 504].includes(e?.status ?? 0) ||
+  /UNAVAILABLE|overloaded|fetch failed|ECONNRESET/i.test(e?.message ?? '');
+/** El modelo no existe para esta clave: se pasa al siguiente sin reintentar. */
+const esModeloNoDisponible = (e: ErrorApi) => e?.status === 404;
+/** Mensaje para el registro: corto y sin nada parecido a una clave de API (RNF-23). */
+const resumirError = (e: ErrorApi) =>
+  `${e?.status ?? e?.name ?? 'sin código'}: ${(e?.message ?? '')
+    .replace(/AIza[0-9A-Za-z_-]+/g, '[clave]')
+    .slice(0, 160)}`;
+const dormir = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Ids cortos que ve Gemini y su traducción a los ids reales. */
 interface Traduccion {
@@ -138,6 +183,8 @@ interface Traduccion {
 export class ValidacionSemanticaService {
   private readonly logger = new Logger(ValidacionSemanticaService.name);
   readonly timeoutMs: number;
+  /** Esperas entre reintentos; las pruebas las ponen en cero. */
+  esperasReintento = ESPERAS_REINTENTO_MS;
 
   constructor(
     @Inject(CLIENTE_GEMINI) private readonly cliente: ClienteGemini,
@@ -152,6 +199,7 @@ export class ValidacionSemanticaService {
     const inicio = performance.now();
     const indices = indexar(datos.instancia);
     const original = evaluar(datos.asignaciones, indices);
+    let modeloUsado = this.cliente.modelo;
     const respaldo = (
       estado: EstadoValidacion,
       detalle: string,
@@ -167,7 +215,7 @@ export class ValidacionSemanticaService {
         evaluacion: original,
         observaciones,
         ajustesAplicados: [],
-        modelo: this.cliente.modelo,
+        modelo: modeloUsado,
         tiempoMs: Math.round(performance.now() - inicio),
         detalle,
       };
@@ -192,31 +240,43 @@ export class ValidacionSemanticaService {
 
       let texto: string;
       try {
-        texto = await this.cliente.generar({
-          instrucciones: INSTRUCCIONES_SISTEMA,
-          mensaje,
-          esquema: ESQUEMA_RESPUESTA,
-          timeoutMs: Math.round(restante),
-        });
+        // En la corrección se usa el modelo que respondió la primera ronda.
+        const modelos =
+          ronda === 1
+            ? [this.cliente.modelo, ...this.cliente.modelosRespaldo]
+            : [modeloUsado];
+        ({ texto, modelo: modeloUsado } = await this.llamar(
+          {
+            instrucciones: INSTRUCCIONES_SISTEMA,
+            mensaje,
+            esquema: ESQUEMA_RESPUESTA,
+          },
+          modelos,
+          inicio + this.timeoutMs,
+        ));
       } catch (error) {
-        const e = error as { name?: string; status?: number; message?: string };
-        if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
+        const fallo =
+          error instanceof FalloGemini
+            ? error
+            : new FalloGemini('ERROR', modeloUsado, undefined);
+        modeloUsado = fallo.modelo;
+        if (fallo.estado === 'TIEMPO_AGOTADO') {
           return respaldo(
             'TIEMPO_AGOTADO',
             `Gemini no respondió en ${Math.round(this.timeoutMs / 1000)} s.`,
             ultimasObservaciones,
           );
         }
-        if (e?.status === 429 || /RESOURCE_EXHAUSTED/.test(e?.message ?? '')) {
+        if (fallo.estado === 'CUOTA_AGOTADA') {
           return respaldo(
             'CUOTA_AGOTADA',
-            `Se agotó la cuota de la API de Gemini para el modelo ${this.cliente.modelo}.`,
+            `Se agotó la cuota de la API de Gemini para el modelo ${fallo.modelo}.`,
             ultimasObservaciones,
           );
         }
         return respaldo(
           'ERROR',
-          'La API de Gemini devolvió un error.',
+          `La API de Gemini devolvió un error${fallo.codigo ? ` (${fallo.codigo})` : ''}.`,
           ultimasObservaciones,
         );
       }
@@ -261,7 +321,7 @@ export class ValidacionSemanticaService {
           posicion: posicionDe(a.asignacion),
           motivo: a.motivo,
         })),
-        modelo: this.cliente.modelo,
+        modelo: modeloUsado,
         tiempoMs: Math.round(performance.now() - inicio),
         detalle: null,
         rondas: ronda,
@@ -312,12 +372,78 @@ export class ValidacionSemanticaService {
       ultimasObservaciones,
     );
   }
+
+  /**
+   * Envía la solicitud probando los modelos en orden, sin pasar del límite. Un error
+   * temporal (alta demanda, caída breve) se reintenta en el mismo modelo con una espera
+   * corta; la cuota agotada, el modelo inexistente o la falta de respuesta pasan al
+   * siguiente modelo. Cada fallo queda en el registro con su código real.
+   */
+  private async llamar(
+    base: Omit<SolicitudGemini, 'modelo' | 'timeoutMs'>,
+    modelos: string[],
+    limite: number,
+  ): Promise<{ texto: string; modelo: string }> {
+    let ultimo: FalloGemini | null = null;
+    for (const [i, modelo] of modelos.entries()) {
+      const hayRespaldo = i < modelos.length - 1;
+      for (let intento = 0; ; intento++) {
+        const restante = limite - performance.now();
+        if (restante < MINIMO_INTENTO_MS) {
+          throw ultimo ?? new FalloGemini('TIEMPO_AGOTADO', modelo, undefined);
+        }
+        try {
+          const texto = await this.cliente.generar({
+            ...base,
+            modelo,
+            timeoutMs: Math.round(
+              hayRespaldo ? Math.min(restante, MAXIMO_PRINCIPAL_MS) : restante,
+            ),
+          });
+          if (i > 0 || intento > 0) {
+            this.logger.log(
+              `Gemini respondió con ${modelo} (intento ${intento + 1}).`,
+            );
+          }
+          return { texto, modelo };
+        } catch (error) {
+          const e = error as ErrorApi;
+          this.logger.warn(
+            `Gemini ${modelo}, intento ${intento + 1}: ${resumirError(e)}`,
+          );
+          const espera = this.esperasReintento[intento];
+          if (esTemporal(e) && espera !== undefined) {
+            if (limite - performance.now() - espera < MINIMO_INTENTO_MS) {
+              ultimo = new FalloGemini('ERROR', modelo, e?.status);
+              break;
+            }
+            await dormir(espera);
+            continue;
+          }
+          if (esTiempoAgotado(e)) {
+            ultimo = new FalloGemini('TIEMPO_AGOTADO', modelo, undefined);
+          } else if (esCuota(e)) {
+            ultimo = new FalloGemini('CUOTA_AGOTADA', modelo, 429);
+          } else if (esTemporal(e) || esModeloNoDisponible(e)) {
+            ultimo = new FalloGemini('ERROR', modelo, e?.status);
+          } else {
+            // Clave inválida, solicitud mal formada: otro modelo no lo arregla.
+            throw new FalloGemini('ERROR', modelo, e?.status);
+          }
+          break;
+        }
+      }
+    }
+    throw ultimo ?? new FalloGemini('ERROR', modelos[0], undefined);
+  }
 }
 
 /** Rondas con Gemini: la propuesta inicial y una corrección si los ajustes rompen RF-18. */
 export const MAX_RONDAS = 2;
 /** Si queda menos de este tiempo de espera, no se intenta la corrección. */
 const MINIMO_RONDA_MS = 15_000;
+/** Si queda menos de este tiempo, no vale la pena otra llamada a Gemini. */
+const MINIMO_INTENTO_MS = 3_000;
 
 const NOMBRE_VIOLACION: Record<Violacion['tipo'], string> = {
   CRUCE_DOCENTE: 'el docente queda con dos clases en la misma franja',

@@ -52,6 +52,9 @@ En producción (`NODE_ENV=production`) el servidor valida al arrancar:
 | `URL_CLIENTE` | URL del frontend (para enlace de recuperación de contraseña) |
 | `GEMINI_API_KEY` | Clave de API de Gemini para validación semántica (formato `AIza`; las claves `AQ.` dan 401) |
 | `GEMINI_MODEL` | Modelo de Gemini. En producción: `gemini-3.5-flash` |
+| `GEMINI_MODELOS_RESPALDO` | Opcional. Modelos que se prueban si el principal responde 503 o 429. Por defecto `gemini-3.5-flash-lite,gemini-3.1-flash-lite` |
+| `GEMINI_TIMEOUT_MS` | Opcional. Espera máxima por horario con reintentos y respaldo incluidos. Por defecto `45000` |
+| `GEMINI_THINKING_LEVEL` | Opcional. Nivel de razonamiento de Gemini 3: `MINIMAL`, `LOW`, `MEDIUM` o `HIGH`. Por defecto `LOW` |
 
 ## Sincronización de esquema
 

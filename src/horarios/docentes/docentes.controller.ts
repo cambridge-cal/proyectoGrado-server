@@ -59,6 +59,18 @@ export class DocentesController {
     );
   }
 
+  @Get('yo/asignaciones-vigentes')
+  @Roles(Rol.DOCENTE)
+  @ApiOperation({
+    summary:
+      'Franjas en las que el docente que inició sesión tiene clase en el horario vigente',
+  })
+  async misAsignacionesVigentes(@UsuarioActual() u: PayloadAccess) {
+    return this.docentes.asignacionesVigentes(
+      await this.docentes.idDelUsuario(u.sub),
+    );
+  }
+
   @Put('yo/disponibilidad')
   @Roles(Rol.DOCENTE)
   @ApiOperation({
@@ -132,6 +144,14 @@ export class DocentesController {
   })
   disponibilidad(@Param('id', ParseUUIDPipe) id: string) {
     return this.docentes.disponibilidad(id);
+  }
+
+  @Get(':id/asignaciones-vigentes')
+  @ApiOperation({
+    summary: 'Franjas en las que el docente tiene clase en el horario vigente',
+  })
+  asignacionesVigentes(@Param('id', ParseUUIDPipe) id: string) {
+    return this.docentes.asignacionesVigentes(id);
   }
 
   @Put(':id/disponibilidad')

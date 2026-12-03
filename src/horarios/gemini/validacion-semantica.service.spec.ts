@@ -3,6 +3,8 @@ import { DiaSemana, Jornada } from '../entidades/enums.js';
 import {
   type ClienteGemini,
   MODELO_POR_DEFECTO,
+  modelosDeRespaldo,
+  nivelRazonamiento,
   presupuestoRazonamiento,
   type SolicitudGemini,
 } from './cliente-gemini.js';
@@ -24,6 +26,7 @@ function cliente(
   const falso: ClienteGemini = {
     configurado,
     modelo: 'gemini-prueba',
+    modelosRespaldo: ['gemini-respaldo'],
     generar: async (s) => {
       solicitudes.push(s);
       return responder(s);
@@ -130,8 +133,11 @@ const datos: DatosValidacion = {
   ],
 };
 
-const servicio = (c: ClienteGemini, valores?: Record<string, string>) =>
-  new ValidacionSemanticaService(c, config(valores));
+const servicio = (c: ClienteGemini, valores?: Record<string, string>) => {
+  const s = new ValidacionSemanticaService(c, config(valores));
+  s.esperasReintento = [0, 0];
+  return s;
+};
 
 describe('ValidacionSemanticaService (RF-17, RNF-18)', () => {
   it('sin GEMINI_API_KEY guarda el horario del AG + BT sin validar', async () => {
@@ -352,12 +358,103 @@ describe('ValidacionSemanticaService (RF-17, RNF-18)', () => {
     });
     const r = await servicio(falso).validar(datos);
     expect(r).toMatchObject({ validadoGemini: false, estado: 'CUOTA_AGOTADA' });
-    expect(r.detalle).toContain('gemini-prueba');
+    expect(r.detalle).toContain('gemini-respaldo');
   });
 
-  it('espera 120 s por defecto (RNF-02)', () => {
+  const aprobado = json({ aprobado: true, observaciones: [], ajustes: [] });
+  const errorApi = (status: number, message = 'fallo') =>
+    Object.assign(new Error(message), { status });
+
+  it('reintenta en el mismo modelo ante un error temporal (503)', async () => {
+    let llamadas = 0;
+    const { falso, solicitudes } = cliente(() => {
+      llamadas++;
+      if (llamadas <= 2) throw errorApi(503, 'UNAVAILABLE: high demand');
+      return aprobado;
+    });
+    const r = await servicio(falso).validar(datos);
+    expect(r).toMatchObject({ validadoGemini: true, modelo: 'gemini-prueba' });
+    expect(solicitudes.map((s) => s.modelo)).toEqual([
+      'gemini-prueba',
+      'gemini-prueba',
+      'gemini-prueba',
+    ]);
+  });
+
+  it('si el principal sigue saturado, responde el modelo de respaldo', async () => {
+    const { falso, solicitudes } = cliente((s) => {
+      if (s.modelo === 'gemini-prueba') throw errorApi(503);
+      return aprobado;
+    });
+    const r = await servicio(falso).validar(datos);
+    expect(r).toMatchObject({
+      validadoGemini: true,
+      estado: 'APROBADO',
+      modelo: 'gemini-respaldo',
+    });
+    expect(solicitudes.map((s) => s.modelo)).toEqual([
+      'gemini-prueba',
+      'gemini-prueba',
+      'gemini-prueba',
+      'gemini-respaldo',
+    ]);
+  });
+
+  it.each([
+    ['cuota agotada (429)', 429],
+    ['modelo inexistente (404)', 404],
+  ])(
+    '%s: pasa al respaldo sin reintentar el principal',
+    async (_caso, status) => {
+      const { falso, solicitudes } = cliente((s) => {
+        if (s.modelo === 'gemini-prueba') throw errorApi(status);
+        return aprobado;
+      });
+      const r = await servicio(falso).validar(datos);
+      expect(r.modelo).toBe('gemini-respaldo');
+      expect(solicitudes.map((s) => s.modelo)).toEqual([
+        'gemini-prueba',
+        'gemini-respaldo',
+      ]);
+    },
+  );
+
+  it('si el principal no responde a tiempo, le deja margen al respaldo', async () => {
+    const { falso, solicitudes } = cliente((s) => {
+      if (s.modelo === 'gemini-prueba')
+        throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+      return aprobado;
+    });
+    const r = await servicio(falso).validar(datos);
+    expect(r.modelo).toBe('gemini-respaldo');
+    expect(solicitudes[0].timeoutMs).toBeLessThanOrEqual(30_000);
+    expect(solicitudes[1].timeoutMs).toBeGreaterThan(10_000);
+  });
+
+  it('una clave inválida (400) no se reintenta ni pasa al respaldo', async () => {
+    const { falso, solicitudes } = cliente(() => {
+      throw errorApi(400, 'API key not valid: AIzaSyEjemplo123');
+    });
+    const r = await servicio(falso).validar(datos);
+    expect(r).toMatchObject({ estado: 'ERROR', validadoGemini: false });
+    expect(r.detalle).toBe('La API de Gemini devolvió un error (400).');
+    expect(solicitudes).toHaveLength(1);
+  });
+
+  it('si todos los modelos fallan, guarda el horario del motor con el código real', async () => {
+    const { falso, solicitudes } = cliente(() => {
+      throw errorApi(503);
+    });
+    const r = await servicio(falso).validar(datos);
+    expect(r).toMatchObject({ estado: 'ERROR', validadoGemini: false });
+    expect(r.detalle).toBe('La API de Gemini devolvió un error (503).');
+    expect(r.asignaciones).toBe(datos.asignaciones);
+    expect(solicitudes).toHaveLength(6);
+  });
+
+  it('espera como máximo 45 s por defecto (RNF-02)', () => {
     const { falso } = cliente(() => '');
-    expect(servicio(falso).timeoutMs).toBe(120_000);
+    expect(servicio(falso).timeoutMs).toBe(45_000);
   });
 
   it('error de la API: respaldo sin exponer el mensaje original', async () => {
@@ -402,6 +499,29 @@ describe('ValidacionSemanticaService (RF-17, RNF-18)', () => {
 describe('Configuración del cliente de Gemini (RNF-30)', () => {
   it('usa Gemini 3.5 Flash por defecto', () => {
     expect(MODELO_POR_DEFECTO).toBe('gemini-3.5-flash');
+  });
+
+  it.each([
+    [undefined, 'LOW'],
+    ['minimal', 'MINIMAL'],
+    ['HIGH', 'HIGH'],
+    ['muchisimo', 'LOW'],
+  ])('nivel de razonamiento con %s: %s', (valor, esperado) => {
+    expect(nivelRazonamiento(valor)).toBe(esperado);
+  });
+
+  it('los modelos de respaldo no repiten el principal ni se duplican', () => {
+    expect(
+      modelosDeRespaldo(
+        ' gemini-a , gemini-3.5-flash,gemini-a,, gemini-b',
+        'gemini-3.5-flash',
+      ),
+    ).toEqual(['gemini-a', 'gemini-b']);
+    expect(modelosDeRespaldo(undefined, 'gemini-3.5-flash')).toEqual([
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+    ]);
+    expect(modelosDeRespaldo('', 'gemini-3.5-flash')).toEqual([]);
   });
 
   it.each([
