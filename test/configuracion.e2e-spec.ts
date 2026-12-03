@@ -21,6 +21,8 @@ describe('Configuración académica: períodos, niveles y cursos (e2e)', () => {
   let activoPrevio: string | null = null;
   // Restablecer la disponibilidad toca a todos los docentes: se guarda y se repone.
   let disponibilidadPrevia: { docenteId: string; franjaId: string }[] = [];
+  // Franjas propias: la base de datos del CI arranca sin ninguna.
+  const franjasPropias: string[] = [];
 
   beforeAll(async () => {
     ({ app, fuente } = await crearApp());
@@ -50,6 +52,8 @@ describe('Configuración académica: períodos, niveles y cursos (e2e)', () => {
         })),
       );
     await fuente.getRepository(Docente).delete({ usuario: { id: docente.id } });
+    if (franjasPropias.length)
+      await fuente.getRepository(FranjaHoraria).delete(franjasPropias);
     await fuente.getRepository(Curso).delete({ nombre: Like(`${marca}%`) });
     await fuente
       .getRepository(NivelIdioma)
@@ -136,8 +140,19 @@ describe('Configuración académica: períodos, niveles y cursos (e2e)', () => {
       especialidad: 'Inglés',
       cargaMaximaSemanal: 20,
     });
+    for (const [inicio, fin, bloque] of [
+      ['06:00', '06:30', 29],
+      ['06:30', '07:00', 30],
+    ] as const) {
+      const franja = await fuente.getRepository(FranjaHoraria).save({
+        dias: ['SAB'] as FranjaHoraria['dias'],
+        horaInicio: inicio,
+        horaFin: fin,
+        bloque,
+      });
+      franjasPropias.push(franja.id);
+    }
     const franjas = await fuente.getRepository(FranjaHoraria).find();
-    expect(franjas.length).toBeGreaterThan(1);
     const totalFranjas = franjas.length;
     const marcarUna = () =>
       http()
