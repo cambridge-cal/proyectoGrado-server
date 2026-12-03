@@ -240,6 +240,7 @@ function crear(datos: Escenario, gemini?: ClienteGemini) {
   const cliente: ClienteGemini = gemini ?? {
     configurado: false,
     modelo: 'gemini-prueba',
+    modelosRespaldo: [],
     generar: vi.fn(),
   };
   const servicio = new HorariosService(
@@ -377,6 +378,7 @@ describe('HorariosService.generar (RF-17, RF-19, RNF-18)', () => {
     const gemini: ClienteGemini = {
       configurado: true,
       modelo: 'gemini-prueba',
+      modelosRespaldo: [],
       generar: async () =>
         JSON.stringify({ aprobado: true, observaciones: [], ajustes: [] }),
     };

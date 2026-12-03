@@ -20,6 +20,8 @@ import { Usuario } from '../../seguridad/entidades/usuario.entity.js';
 import { CARGA_MAXIMA_POR_DEFECTO } from '../../seguridad/usuarios/usuarios.service.js';
 import { Disponibilidad } from '../entidades/disponibilidad.entity.js';
 import { FranjaHoraria } from '../entidades/franja-horaria.entity.js';
+import { Grupo } from '../entidades/grupo.entity.js';
+import { Horario } from '../entidades/horario.entity.js';
 import {
   ActualizarDocenteDto,
   CrearDocenteDto,
@@ -157,6 +159,41 @@ export class DocentesService {
       order: { franjaHoraria: { dias: 'ASC', horaInicio: 'ASC' } },
     });
     return filas.map((fila) => fila.franjaHoraria);
+  }
+
+  /**
+   * Franjas en las que el docente tiene clase en el horario vigente (el más reciente sin
+   * archivar del período activo), con los grupos que dicta en cada una. La grilla de
+   * disponibilidad las muestra como asignadas; la disponibilidad marcada no cambia, porque
+   * el motor la necesita para volver a generar el horario.
+   */
+  async asignacionesVigentes(
+    docenteId: string,
+  ): Promise<{ franjaId: string; grupos: string[] }[]> {
+    await this.buscar(this.fuente.manager, docenteId);
+    const horario = await this.fuente.getRepository(Horario).findOne({
+      where: { archivado: false, periodo: { activo: true } },
+      order: { creadoEn: 'DESC' },
+    });
+    const propias = (horario?.asignaciones ?? []).filter(
+      (a) => a.docenteId === docenteId,
+    );
+    if (!propias.length) return [];
+    const grupos = await this.fuente
+      .getRepository(Grupo)
+      .findBy({ id: In([...new Set(propias.map((a) => a.grupoId))]) });
+    const codigo = new Map(grupos.map((g) => [g.id, g.codigo]));
+    const porFranja = new Map<string, Set<string>>();
+    for (const a of propias) {
+      const conjunto = porFranja.get(a.franjaId) ?? new Set<string>();
+      // Un grupo eliminado después de generar el horario se muestra sin código.
+      conjunto.add(codigo.get(a.grupoId) ?? 'Grupo eliminado');
+      porFranja.set(a.franjaId, conjunto);
+    }
+    return [...porFranja].map(([franjaId, codigos]) => ({
+      franjaId,
+      grupos: [...codigos].sort(),
+    }));
   }
 
   /** RF-16: reemplaza las franjas disponibles del docente por las recibidas. */

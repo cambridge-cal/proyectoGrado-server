@@ -4,6 +4,8 @@ import { DataSource, In } from 'typeorm';
 import {
   Disponibilidad,
   FranjaHoraria,
+  Horario,
+  PeriodoAcademico,
 } from '../src/horarios/entidades/index.js';
 import { Docente, Rol } from '../src/seguridad/entidades/index.js';
 import { borrarUsuarios, crearApp, usuarioConSesion } from './utilidades.js';
@@ -119,6 +121,68 @@ describe('Docentes y disponibilidades (e2e)', () => {
       lista.body.datos.find((d: { id: string }) => d.id === docenteId)
         .franjasDisponibles,
     ).toBe(2);
+  });
+
+  it('muestra las franjas en las que el docente tiene clase en el horario vigente', async () => {
+    const periodos = fuente.getRepository(PeriodoAcademico);
+    let periodo = await periodos.findOneBy({ activo: true });
+    const periodoPropio = !periodo;
+    periodo ??= await periodos.save({
+      nombre: `${marca}-p`,
+      fechaInicio: '2032-01-20',
+      fechaFin: '2032-06-10',
+      activo: true,
+    });
+    const sinGrupo = '00000000-0000-4000-8000-000000000001';
+    const horario = await fuente.getRepository(Horario).save({
+      periodo,
+      asignaciones: [
+        {
+          grupoId: sinGrupo,
+          docenteId,
+          aulaId: sinGrupo,
+          franjaId: franjas[1],
+        },
+        // De otro docente: no debe aparecer.
+        {
+          grupoId: sinGrupo,
+          docenteId: sinGrupo,
+          aulaId: sinGrupo,
+          franjaId: franjas[0],
+        },
+      ],
+      fitness: 1,
+      generaciones: 1,
+      tiempoEjecucionMs: 1,
+      validacion: {} as Horario['validacion'],
+      archivado: false,
+    });
+    try {
+      const esperado = [{ franjaId: franjas[1], grupos: ['Grupo eliminado'] }];
+      const admin = await http()
+        .get(`/api/docentes/${docenteId}/asignaciones-vigentes`)
+        .set(comoAdmin())
+        .expect(200);
+      expect(admin.body).toEqual(esperado);
+      const propio = await http()
+        .get('/api/docentes/yo/asignaciones-vigentes')
+        .set('Authorization', `Bearer ${profe.token}`)
+        .expect(200);
+      expect(propio.body).toEqual(esperado);
+
+      // Archivado deja de ser el horario vigente.
+      await fuente
+        .getRepository(Horario)
+        .update({ id: horario.id }, { archivado: true });
+      const archivado = await http()
+        .get(`/api/docentes/${docenteId}/asignaciones-vigentes`)
+        .set(comoAdmin())
+        .expect(200);
+      expect(archivado.body).toEqual([]);
+    } finally {
+      await fuente.getRepository(Horario).delete({ id: horario.id });
+      if (periodoPropio) await periodos.delete({ id: periodo.id });
+    }
   });
 
   it('un docente sin perfil no puede registrar disponibilidad y un estudiante no entra', async () => {
